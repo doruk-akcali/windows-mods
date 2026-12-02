@@ -13,9 +13,12 @@ type CrabState = {
   usage: number
   // The 7-day (weekly) usage in percent, -1 likewise; it colors the crab's flag.
   weekly: number
+  // The session that put the crab up, so only it takes the crab down (even
+  // after its module was reloaded and forgot it had).
+  owner: string
 }
 
-type TaskState = Omit<CrabState, 'usage' | 'weekly'>
+type TaskState = Omit<CrabState, 'usage' | 'weekly' | 'owner'>
 type RateLimits = readonly { kind: string; percentUsed: number }[]
 
 const TOOL = 'eta'
@@ -35,12 +38,46 @@ let isActive = false
 let usage = -1
 let weekly = -1
 let last: TaskState = { active: false, minutes: 0, task: '', setAt: 0 }
+let popupRunning = false
+
+// The path is set in session.start, but the module can be reloaded mid-session
+// (which resets module variables without a new session.start); work it out
+// again on demand so eta calls never silently stop reaching the popup, and
+// re-read the usage so the crab keeps its colour.
+async function ensureStateFile($: EngineInterface) {
+  if (stateFile !== undefined) return stateFile
+  const base = await $.env.get('LOCALAPPDATA')
+  if (base === undefined) return undefined
+  stateFile = `${base}\\crab-eta\\state.json`
+  if (usage < 0 || weekly < 0) {
+    try {
+      const { rateLimits } = await $.session.usage()
+      usage = percentOf(rateLimits, 'five_hour', usage)
+      weekly = percentOf(rateLimits, 'seven_day', weekly)
+    } catch {}
+  }
+  return stateFile
+}
 
 async function writeState($: EngineInterface, state: TaskState) {
   last = state
-  if (stateFile === undefined) return
-  const full: CrabState = { ...state, usage, weekly }
-  await $.fs.write(stateFile, JSON.stringify(full))
+  const file = await ensureStateFile($)
+  if (file === undefined) return
+  const full: CrabState = { ...state, usage, weekly, owner: await $.session.id() }
+  await $.fs.write(file, JSON.stringify(full))
+}
+
+// Whether the state file shows a crab this session put up (a reloaded module
+// has isActive false, but its crab may still be up).
+async function ownsShownCrab($: EngineInterface) {
+  const file = await ensureStateFile($)
+  if (file === undefined) return false
+  try {
+    const state = JSON.parse(String(await $.fs.read(file))) as Partial<CrabState>
+    return state.active === true && state.owner === (await $.session.id())
+  } catch {
+    return false
+  }
 }
 
 function percentOf(limits: RateLimits, kind: string, fallback: number) {
@@ -58,18 +95,32 @@ async function setUsage($: EngineInterface, limits: RateLimits) {
 
 async function show($: EngineInterface, minutes: number, task: string) {
   isActive = true
+  // The popup belongs to the session that started it and ends with it (or
+  // with a module reload): start one again if this module has none running;
+  // a second copy exits at once (single-instance mutex in the script).
+  const file = await ensureStateFile($)
+  if (file !== undefined && !popupRunning) void runPopup($, file)
   await writeState($, { active: true, minutes, task, setAt: await $.clock.now() })
   $.ui.status(`🦀 ~${Math.max(1, Math.ceil(minutes))} min left`)
 }
 
 async function finish($: EngineInterface) {
-  if (!isActive) return
+  if (!isActive && !(await ownsShownCrab($))) return
   isActive = false
   await writeState($, { active: false, minutes: 0, task: '', setAt: await $.clock.now() })
   $.ui.status(undefined)
 }
 
 async function runPopup($: EngineInterface, file: string) {
+  popupRunning = true
+  try {
+    await pipePopup($, file)
+  } finally {
+    popupRunning = false
+  }
+}
+
+async function pipePopup($: EngineInterface, file: string) {
   const child = $.process.spawn({
     argv: [
       'powershell.exe', '-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass',
