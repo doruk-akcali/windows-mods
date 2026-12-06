@@ -1,5 +1,6 @@
-// Gaming mode: while it runs, keys that pull you out of a game are blocked.
-// Start it again (the desktop shortcut) to turn it off. Built with w64devkit:
+// Gaming mode: while on, keys that pull you out of a game are blocked.
+// Ctrl+Alt+F12 or the desktop shortcut toggles it; it listens in the
+// background from login (--autorun starts it off). Built with w64devkit:
 //   gcc -std=c99 -Os -municode -mwindows -s -o gaming-mode.exe gaming-mode.c -lgdi32 -lwinmm
 #ifndef UNICODE
 #define UNICODE
@@ -12,6 +13,10 @@
 
 #define CLASS_NAME L"GamingModeWindow"
 #define BANNER_MS  1600
+#define WM_APP_TOGGLE (WM_APP + 1)
+
+static void Toggle(void);
+static void TurnOff(bool announce);
 
 static HWND  Window;
 static HHOOK Hook;
@@ -131,48 +136,67 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
 		EndPaint(hwnd, &ps);
 		return 0;
 	}
-	case WM_TIMER:
+	case WM_TIMER: // A banner's time is up
 		DestroyWindow(hwnd);
-		if (hwnd != Window && !Hook) PostQuitMessage(0); // The "off" banner was the last thing to show
 		return 0;
-	case WM_CLOSE: // A second start asks this one to turn off
-		if (hwnd == Window) {
-			if (!Hook) return 0; // Already turning off
-			SetWindowTextW(Window, L""); // A start from now on turns it on again
-			UnhookWindowsHookEx(Hook); Hook = NULL;
-			AccessibilityShortcuts(false);
-			ResumeShotPeek();
-			Beep(880, 90); Beep(560, 120); // Falling = off
-			ShowBanner(L"Gaming mode off");
-			return 0;
-		}
+	case WM_HOTKEY:      // Ctrl+Alt+F12
+	case WM_APP_TOGGLE:  // The desktop shortcut, started while this runs
+		if (hwnd == Window) { Toggle(); return 0; }
 		break;
+	case WM_ENDSESSION:  // Signing out / shutting down: leave everything as it was
+		if (wparam && Hook) TurnOff(false);
+		return 0;
 	}
 	return DefWindowProcW(hwnd, msg, wparam, lparam);
 }
 
+static void TurnOn(void)
+{
+	Hook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardProc, NULL, 0);
+	AccessibilityShortcuts(true);
+	PauseShotPeek();
+	Beep(560, 90); Beep(880, 120); // Rising = on
+	ShowBanner(L"Gaming mode on");
+}
+
+static void TurnOff(bool announce)
+{
+	UnhookWindowsHookEx(Hook); Hook = NULL;
+	AccessibilityShortcuts(false);
+	ResumeShotPeek();
+	ShotPeekWasRunning = false;
+	if (announce) {
+		Beep(880, 90); Beep(560, 120); // Falling = off
+		ShowBanner(L"Gaming mode off");
+	}
+}
+
+static void Toggle(void) { if (Hook) TurnOff(true); else TurnOn(); }
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show)
 {
-	(void)prev; (void)args; (void)show;
+	(void)prev; (void)show;
 	SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+	bool autorun = args && wcsstr(args, L"--autorun");
 
+	// Already listening: the shortcut just toggles that copy
 	HWND running = FindWindowW(CLASS_NAME, L"Gaming mode");
-	if (running) { PostMessageW(running, WM_CLOSE, 0, 0); return 0; } // Toggle off
+	if (running) {
+		if (!autorun) PostMessageW(running, WM_APP_TOGGLE, 0, 0);
+		return 0;
+	}
 
 	WNDCLASSW wc = {0};
 	wc.lpfnWndProc = WndProc; wc.hInstance = inst; wc.lpszClassName = CLASS_NAME;
 	wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
 	RegisterClassW(&wc);
 	Window = CreateWindowExW(WS_EX_TOOLWINDOW, CLASS_NAME, L"Gaming mode", WS_POPUP, 0, 0, 0, 0, NULL, NULL, inst, NULL);
-
 	SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS); // The hook must answer at once, even under game load
-	Hook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardProc, NULL, 0);
-	AccessibilityShortcuts(true);
-	PauseShotPeek();
-	Beep(560, 90); Beep(880, 120); // Rising = on
-	ShowBanner(L"Gaming mode on");
+	RegisterHotKey(Window, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F12);
+
+	if (!autorun) TurnOn(); // Started by the shortcut: that's a request to turn it on
 
 	for (MSG m; GetMessageW(&m, NULL, 0, 0) > 0;) { TranslateMessage(&m); DispatchMessageW(&m); }
-	if (Hook) { UnhookWindowsHookEx(Hook); AccessibilityShortcuts(false); ResumeShotPeek(); }
+	if (Hook) TurnOff(false);
 	return 0;
 }
