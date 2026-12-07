@@ -7,6 +7,7 @@ Small tools and tweaks for Windows 11 and the Claude desktop app. Larger project
 | [`crab-eta/`](crab-eta) | Claude Code mod: during long tasks, a Claude crab at the bottom-right of the screen shows the minutes left; its colour follows the 5-hour usage and the flag in its claw the weekly usage |
 | [`claude-game-mode/`](claude-game-mode) | Ctrl+Alt+G shrinks the Claude app's CPU and RAM use (below-normal priority, efficiency mode, RAM cap) without closing it, so remote chats stay connected while gaming. The app itself runs at full speed whenever its window is on screen, so switching to it stays instant |
 | [`cursor-resizer/`](cursor-resizer) | Redraws a Windows cursor pack (`.cur` / `.ani`) smaller, keeping every frame sharp and the click point exact — used to make the [apple_cursor](https://github.com/ful1e5/apple_cursor) macOS pointers 85% size |
+| [`net-fallback/`](net-fallback) | Keeps the laptop online: when the internet is gone for ~10 s it joins the phone's hotspot, and goes back to Wi-Fi when that works again. Only acts on battery or away from home |
 | [`scripts/`](scripts) | `lockout-report.ps1`: saves the last 24 h of failed sign-ins and account lockouts from the Security log (admin terminal). `monthly-cleanup.ps1`: monthly clear-out of temporary data, run by Task Scheduler |
 
 ## crab-eta
@@ -53,3 +54,31 @@ powershell.exe -File scripts\install-monthly-cleanup.ps1           # task "Month
 ```
 
 The task runs as the current user, catches up after a missed run (laptop off or asleep), and starts PowerShell through `conhost --headless` so no console window flashes.
+
+## net-fallback
+
+```
+gcc -std=c99 -Os -Wall -municode -mwindows -s -o net-fallback.exe net-fallback.c -lwinhttp -lwlanapi -lole32 -loleaut32 -lgdi32
+net-fallback.exe            # stay in the background
+net-fallback.exe --status   # write status.txt: internet, power, networks, whether it would switch now
+net-fallback.exe --exit     # stop the running copy
+net-fallback.exe --dry --down   # pretend the internet is gone, log what it would do, change nothing
+```
+
+Settings are in `net-fallback.ini` next to the exe, saved as UTF-16 (the names are Wi-Fi profile names):
+
+```
+[net-fallback]
+Hotspot=My iPhone
+Home=My home Wi-Fi
+```
+
+Every 5 s it fetches a tiny page from two hosts. Two misses in a row count as "no internet"; a sign-in page (café, hotel) does not. It then joins the hotspot **if the laptop is on battery or not at home**. A plugged-in laptop doesn't move, so "at home" means the last network it was on since start or wake was the home one. While on the hotspot it steps off after 3 min (then 6, 12, up to 30) to let Windows rejoin a known Wi-Fi; if that has internet it stays, otherwise it goes back to the hotspot. A hotspot you joined by hand is left alone. Everything is logged to `net-fallback.log`.
+
+Set the hotspot profile to metered, manual and "connect even if not broadcasting", so only this tool joins it and a phone that stopped advertising is still found:
+
+```
+netsh wlan set profileparameter name="My iPhone" cost=Fixed connectionmode=manual nonBroadcast=yes
+```
+
+It reads network names from the Network List rather than the Wi-Fi API, so it works with Windows Location turned off.
