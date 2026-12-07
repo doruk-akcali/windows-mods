@@ -20,11 +20,6 @@ using System.Windows.Forms;
 public class CrabForm : Form
 {
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
-    [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
-    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
-    [DllImport("kernel32.dll")] static extern uint GetPriorityClass(IntPtr h);
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    static extern bool QueryFullProcessImageName(IntPtr h, int flags, System.Text.StringBuilder name, ref int size);
 
     static readonly string[] Body = {
         "...#######...",
@@ -141,11 +136,11 @@ public class CrabForm : Form
     {
         try
         {
-            var info = new FileInfo(stateFile);
+            var info = Newest();
             if (info.Exists && info.LastWriteTimeUtc != lastWrite)
             {
                 lastWrite = info.LastWriteTimeUtc;
-                var json = File.ReadAllText(stateFile);
+                var json = File.ReadAllText(info.FullName);
                 bool wasActive = active;
                 active = Regex.IsMatch(json, "\"active\"\\s*:\\s*true");
                 minutes = Num(json, "minutes");
@@ -167,25 +162,35 @@ public class CrabForm : Form
         Invalidate();
     }
 
-    // Claude Game Mode puts the Claude desktop app at Below Normal priority.
-    static bool GameModeOn()
+    // Sessions started by the Claude desktop app (an MSIX package) have their
+    // LOCALAPPDATA writes redirected to Packages\Claude_*\LocalCache\Local, so
+    // the same state file exists twice; follow whichever was written last.
+    FileInfo Newest()
     {
-        foreach (var p in System.Diagnostics.Process.GetProcessesByName("claude"))
+        var best = new FileInfo(stateFile);
+        try
         {
-            IntPtr h = OpenProcess(0x1000, false, p.Id); // query limited information
-            if (h == IntPtr.Zero) continue;
-            try
-            {
-                var sb = new System.Text.StringBuilder(1024);
-                int size = sb.Capacity;
-                if (QueryFullProcessImageName(h, 0, sb, ref size)
-                    && sb.ToString().IndexOf("\\WindowsApps\\", StringComparison.OrdinalIgnoreCase) >= 0
-                    && GetPriorityClass(h) == 0x4000) return true; // BELOW_NORMAL_PRIORITY_CLASS
-            }
-            finally { CloseHandle(h); }
+            var local = Path.GetDirectoryName(Path.GetDirectoryName(stateFile));
+            var packages = Path.Combine(local, "Packages");
+            if (Directory.Exists(packages))
+                foreach (var dir in Directory.GetDirectories(packages, "Claude_*"))
+                {
+                    var f = new FileInfo(Path.Combine(dir, "LocalCache\\Local\\crab-eta\\state.json"));
+                    if (f.Exists && (!best.Exists || f.LastWriteTimeUtc > best.LastWriteTimeUtc)) best = f;
+                }
         }
-        return false;
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return best;
     }
+
+    // Claude Game Mode is on while its marker file exists (since 9 Nov 2026;
+    // the app's priority no longer says, as the app runs at full speed while
+    // its window is open).
+    static readonly string GameModeMarker = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude\\tools\\gamemode.on");
+
+    static bool GameModeOn() { return File.Exists(GameModeMarker); }
 
     static double Num(string json, string key)
     {
