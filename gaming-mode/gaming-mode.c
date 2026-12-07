@@ -1,6 +1,8 @@
 // Gaming mode: while on, keys that pull you out of a game are blocked.
 // Ctrl+Alt+F12 or the desktop shortcut toggles it; it listens in the
-// background from login (--autorun starts it off). Built with w64devkit:
+// background from login (--autorun starts it off). Plugged in, it also puts
+// G-Helper in its gaming mode. Run it as admin (install-admin-task.ps1) to
+// reach admin games and G-Helper from inside them. Built with w64devkit:
 //   gcc -std=c99 -Os -municode -mwindows -s -o gaming-mode.exe gaming-mode.c -lgdi32 -lwinmm
 #ifndef UNICODE
 #define UNICODE
@@ -14,6 +16,12 @@
 #define CLASS_NAME L"GamingModeWindow"
 #define BANNER_MS  1600
 #define WM_APP_TOGGLE (WM_APP + 1)
+#define TIMER_GHELPER 2
+
+// G-Helper switches performance mode on Ctrl+Shift+Alt+F19 (its first custom
+// mode) and +F20 (its second): gaming mode picks the second while on, the first when off
+#define GHELPER_REGULAR VK_F19
+#define GHELPER_GAMING  VK_F20
 
 static void Toggle(void);
 static void TurnOff(bool announce);
@@ -27,6 +35,9 @@ static TOGGLEKEYS ToggleOld = {sizeof ToggleOld};
 static bool  ShotPeekWasRunning;
 static wchar_t ShotPeekPath[MAX_PATH];
 static const wchar_t *BannerText;
+static bool  SwitchedGHelper;  // We put G-Helper in its gaming mode
+static WORD  GHelperKey;       // Waiting to be sent (TIMER_GHELPER)
+static int   GHelperWaits;
 
 static bool Down(int vk) { return GetAsyncKeyState(vk) & 0x8000; }
 
@@ -103,6 +114,31 @@ static void ResumeShotPeek(void)
 	if (ShotPeekWasRunning) ShellExecuteW(NULL, L"open", ShotPeekPath, L"--autorun", NULL, SW_SHOWNORMAL);
 }
 
+static void SendGHelperKey(WORD vk)
+{
+	WORD keys[] = {VK_CONTROL, VK_SHIFT, VK_MENU, vk};
+	INPUT in[8] = {0};
+	for (int i = 0; i < 4; i++) {
+		in[i].type = INPUT_KEYBOARD; in[i].ki.wVk = keys[i];
+		in[7 - i].type = INPUT_KEYBOARD; in[7 - i].ki.wVk = keys[i]; in[7 - i].ki.dwFlags = KEYEVENTF_KEYUP;
+	}
+	SendInput(8, in, sizeof *in);
+}
+
+// Sent once Ctrl/Alt/Shift are let go (the Ctrl+Alt+F12 that got us here), so
+// our key-ups don't cut across keys still held
+static void QueueGHelperKey(WORD vk)
+{
+	GHelperKey = vk; GHelperWaits = 0;
+	SetTimer(Window, TIMER_GHELPER, 100, NULL);
+}
+
+static bool PluggedIn(void)
+{
+	SYSTEM_POWER_STATUS p;
+	return GetSystemPowerStatus(&p) && p.ACLineStatus == 1;
+}
+
 // A small banner at the bottom right, like Claude Game Mode's
 static void ShowBanner(const wchar_t *text)
 {
@@ -136,8 +172,19 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
 		EndPaint(hwnd, &ps);
 		return 0;
 	}
-	case WM_TIMER: // A banner's time is up
-		DestroyWindow(hwnd);
+	case WM_TIMER:
+		if (hwnd == Window) {
+			if (wparam != TIMER_GHELPER) return 0;
+			bool held = Down(VK_CONTROL) || Down(VK_MENU) || Down(VK_SHIFT);
+			if (held && ++GHelperWaits < 30) return 0; // Up to 3 s
+			KillTimer(hwnd, TIMER_GHELPER);
+			SendGHelperKey(GHelperKey);
+			return 0;
+		}
+		DestroyWindow(hwnd); // A banner's time is up
+		return 0;
+	case WM_DESTROY:
+		if (hwnd == Window) PostQuitMessage(0);
 		return 0;
 	case WM_HOTKEY:      // Ctrl+Alt+F12
 	case WM_APP_TOGGLE:  // The desktop shortcut, started while this runs
@@ -155,6 +202,7 @@ static void TurnOn(void)
 	Hook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardProc, NULL, 0);
 	AccessibilityShortcuts(true);
 	PauseShotPeek();
+	if (PluggedIn()) { SwitchedGHelper = true; QueueGHelperKey(GHELPER_GAMING); } // On battery the GPU is off anyway
 	Beep(560, 90); Beep(880, 120); // Rising = on
 	ShowBanner(L"Gaming mode on");
 }
@@ -165,6 +213,11 @@ static void TurnOff(bool announce)
 	AccessibilityShortcuts(false);
 	ResumeShotPeek();
 	ShotPeekWasRunning = false;
+	if (SwitchedGHelper) {
+		SwitchedGHelper = false;
+		if (announce) QueueGHelperKey(GHELPER_REGULAR);
+		else SendGHelperKey(GHELPER_REGULAR); // Signing out: no time to wait
+	}
 	if (announce) {
 		Beep(880, 90); Beep(560, 120); // Falling = off
 		ShowBanner(L"Gaming mode off");
@@ -191,6 +244,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show)
 	wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
 	RegisterClassW(&wc);
 	Window = CreateWindowExW(WS_EX_TOOLWINDOW, CLASS_NAME, L"Gaming mode", WS_POPUP, 0, 0, 0, 0, NULL, NULL, inst, NULL);
+	ChangeWindowMessageFilterEx(Window, WM_APP_TOGGLE, MSGFLT_ALLOW, NULL); // Run as admin, the (non-admin) shortcut must still reach us
 	SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS); // The hook must answer at once, even under game load
 	RegisterHotKey(Window, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F12);
 
