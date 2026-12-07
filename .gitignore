@@ -3,3 +3,6 @@
 *.png
 gamemode.on
 cleanup.log
+*.ini
+*.log
+*.old
