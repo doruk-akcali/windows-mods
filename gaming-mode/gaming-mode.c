@@ -1,5 +1,6 @@
 // Gaming mode: while on, keys that pull you out of a game are blocked.
-// Ctrl+Alt+F12 or the desktop shortcut toggles it; it listens in the
+// Ctrl+Alt+F12 or the desktop shortcut toggles it, and it turns on by itself
+// while a game from Games[] runs; it listens in the
 // background from login (--autorun starts it off). Plugged in, it also puts
 // G-Helper in its gaming mode. Run it as admin (install-admin-task.ps1) to
 // reach admin games and G-Helper from inside them. Built with w64devkit:
@@ -17,6 +18,12 @@
 #define BANNER_MS  1600
 #define WM_APP_TOGGLE (WM_APP + 1)
 #define TIMER_GHELPER 2
+#define TIMER_GAMES   3
+#define GAMES_MS      3000  // How often to look for a game
+#define GHELPER_GAP_MS 6000 // G-Helper closed itself when two mode switches came 4 s apart
+
+// Gaming mode turns on by itself while one of these runs, and off when it closes
+static const wchar_t *Games[] = {L"Overwatch.exe"};
 
 // G-Helper switches performance mode on Ctrl+Shift+Alt+F19 (its first custom
 // mode) and +F20 (its second): gaming mode picks the second while on, the first when off
@@ -24,6 +31,7 @@
 #define GHELPER_GAMING  VK_F20
 
 static void Toggle(void);
+static void TurnOn(void);
 static void TurnOff(bool announce);
 
 static HWND  Window;
@@ -38,6 +46,8 @@ static const wchar_t *BannerText;
 static bool  SwitchedGHelper;  // We put G-Helper in its gaming mode
 static WORD  GHelperKey;       // Waiting to be sent (TIMER_GHELPER)
 static int   GHelperWaits;
+static ULONGLONG LastGHelper;  // When the last mode key was sent
+static bool  GameWasRunning, AutoOn; // AutoOn: turned on by a game starting, not by hand
 
 static bool Down(int vk) { return GetAsyncKeyState(vk) & 0x8000; }
 
@@ -133,6 +143,18 @@ static void QueueGHelperKey(WORD vk)
 	SetTimer(Window, TIMER_GHELPER, 100, NULL);
 }
 
+static bool GameRunning(void)
+{
+	bool found = false;
+	HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+	PROCESSENTRY32W e = {sizeof e};
+	for (BOOL ok = Process32FirstW(snap, &e); ok && !found; ok = Process32NextW(snap, &e))
+		for (size_t i = 0; i < sizeof Games / sizeof *Games; i++)
+			if (_wcsicmp(e.szExeFile, Games[i]) == 0) found = true;
+	CloseHandle(snap);
+	return found;
+}
+
 static bool PluggedIn(void)
 {
 	SYSTEM_POWER_STATUS p;
@@ -174,10 +196,21 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
 	}
 	case WM_TIMER:
 		if (hwnd == Window) {
+			if (wparam == TIMER_GAMES) {
+				// Only on the game starting or closing, so a toggle by hand in between stands
+				bool running = GameRunning();
+				if (running && !GameWasRunning && !Hook) { TurnOn(); AutoOn = true; }
+				if (!running && GameWasRunning && Hook && AutoOn) TurnOff(true);
+				if (!running) AutoOn = false;
+				GameWasRunning = running;
+				return 0;
+			}
 			if (wparam != TIMER_GHELPER) return 0;
 			bool held = Down(VK_CONTROL) || Down(VK_MENU) || Down(VK_SHIFT);
 			if (held && ++GHelperWaits < 30) return 0; // Up to 3 s
+			if (GetTickCount64() - LastGHelper < GHELPER_GAP_MS) return 0;
 			KillTimer(hwnd, TIMER_GHELPER);
+			LastGHelper = GetTickCount64();
 			SendGHelperKey(GHelperKey);
 			return 0;
 		}
@@ -224,7 +257,7 @@ static void TurnOff(bool announce)
 	}
 }
 
-static void Toggle(void) { if (Hook) TurnOff(true); else TurnOn(); }
+static void Toggle(void) { AutoOn = false; if (Hook) TurnOff(true); else TurnOn(); }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show)
 {
@@ -249,6 +282,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show)
 	RegisterHotKey(Window, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F12);
 
 	if (!autorun) TurnOn(); // Started by the shortcut: that's a request to turn it on
+	SetTimer(Window, TIMER_GAMES, GAMES_MS, NULL);
 
 	for (MSG m; GetMessageW(&m, NULL, 0, 0) > 0;) { TranslateMessage(&m); DispatchMessageW(&m); }
 	if (Hook) TurnOff(false);
