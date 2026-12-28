@@ -36,24 +36,31 @@ Then point Settings → Mouse pointer (or `HKCU\Control Panel\Cursors`) at the o
 
 ## monthly-cleanup
 
-`scripts/monthly-cleanup.ps1` clears data that is only ever temporary, and logs what it freed to `cleanup.log` next to itself:
+`scripts/monthly-cleanup.ps1` (PowerShell 7) deletes data that is only ever temporary, and asks about large folders it isn't sure of.
 
-| Folder | Rule |
+| Deleted without asking | Rule |
 |---|---|
-| `%TEMP%` | items untouched for 7+ days (newer ones may be in use) |
-| `%LOCALAPPDATA%\CrashDumps` | dumps older than 7 days |
-| Spotify streaming cache | only while Spotify is closed |
-| Brave / Chrome / Edge `Cache`, `Code Cache`, `GPUCache` | only while that browser is closed; history, logins and cookies are untouched |
-| Recycle Bin | items deleted more than 30 days ago |
+| Temp items | nothing in them changed for 7+ days |
+| Claude chat scratch folders | idle for 30+ days |
+| Crash dumps | older than 7 days |
+| pip cache, old app updater downloads | files older than 1 and 30 days |
+| Shader caches | only files not used for 30+ days, so current games don't stutter |
+| Brave, Chrome, Edge, Spotify, Discord, Steam, Obsidian, VS Code, Riot caches | only while that app is closed; no history, logins or cookies |
+| Recycle Bin | items deleted 30+ days ago |
 
-GPU shader caches, `hiberfil.sys`, `pagefile.sys` and Downloads are left alone on purpose.
+`scripts/monthly-cleanup-admin.ps1` does the system part: Windows Temp, `MEMORY.DMP`, driver crash reports, NVIDIA driver downloads and old Windows Update downloads. Small dumps in `C:\Windows\Minidump` stay.
+
+Everything else that looks temporary and is large ends up as a numbered question in `mail.txt` and `last-report.json`. An item that changed after the report is never deleted. Links are never followed.
 
 ```
-powershell.exe -File scripts\monthly-cleanup.ps1 -WhatIf          # dry run: shows what would go
-powershell.exe -File scripts\install-monthly-cleanup.ps1           # task "Monthly Cleanup": 1st of each month, 13:00
+pwsh -File scripts\monthly-cleanup.ps1 -WhatIf              # dry run
+pwsh -Command "scripts\monthly-cleanup.ps1 -Delete 1,3"     # delete those numbers from the last report
+pwsh -Command "scripts\monthly-cleanup.ps1 -Keep 2"         # never ask about that one again (keep.txt)
+pwsh -File scripts\install-monthly-cleanup.ps1              # task "Monthly Cleanup": 1st of each month, 13:00
+pwsh -File scripts\install-monthly-cleanup.ps1 -Admin       # elevated: "Monthly Cleanup (admin)", 12:45, and runs it once
 ```
 
-The task runs as the current user, catches up after a missed run (laptop off or asleep), and starts PowerShell through `conhost --headless` so no console window flashes.
+Both tasks catch up after a missed run and start through `conhost --headless`, so no console window flashes.
 
 ## net-fallback
 
