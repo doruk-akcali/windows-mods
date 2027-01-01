@@ -50,7 +50,7 @@ Then point Settings → Mouse pointer (or `HKCU\Control Panel\Cursors`) at the o
 
 `scripts/monthly-cleanup-admin.ps1` does the system part: Windows Temp, `MEMORY.DMP`, driver crash reports, NVIDIA driver downloads and old Windows Update downloads. Small dumps in `C:\Windows\Minidump` stay.
 
-Everything else that looks temporary and is large ends up as a numbered question in `mail.txt` and `last-report.json`. An item that changed after the report is never deleted. Links are never followed.
+Everything else that looks temporary and is large ends up as a numbered question in `message.txt` and `last-report.json`. The message goes to Telegram through a separate `send-telegram.ps1` (not in this repo); without it, read `message.txt`. An item that changed after the report is never deleted. Links are never followed.
 
 ```
 pwsh -File scripts\monthly-cleanup.ps1 -WhatIf              # dry run
