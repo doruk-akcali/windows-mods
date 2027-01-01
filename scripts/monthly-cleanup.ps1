@@ -1,10 +1,12 @@
 ﻿<#
   monthly-cleanup.ps1 (PowerShell 7) - clears temporary data once a month and asks about the rest.
 
-  monthly-cleanup.ps1             clean, then write last-report.json, mail.txt and cleanup.log
-  monthly-cleanup.ps1 -WhatIf     same, but delete nothing
+  monthly-cleanup.ps1             clean, write last-report.json, message.txt and cleanup.log, and send the message to Telegram
+  monthly-cleanup.ps1 -WhatIf     same, but delete nothing and send nothing (add -Send to send it anyway)
   monthly-cleanup.ps1 -Delete 1,3 delete those numbers from the last report's questions
   monthly-cleanup.ps1 -Keep 2     never ask about that one again (keep.txt)
+
+  Doruk answers in Telegram ("delete 1 3, keep 2"); the bot chat runs -Delete / -Keep for him.
 
   Deleted without asking: Temp items idle for 7+ days, Claude chat scratch folders idle for 30+ days,
   crash dumps, pip's download cache, shader cache files unused for 30+ days, old app updater downloads,
@@ -15,7 +17,11 @@
   large folder whose name looks temporary. Links are never followed. WhatsApp/Amethyst data, OneDrive
   and installer stores that Windows needs are never touched or listed.
 #>
-param([switch]$WhatIf, [int[]]$Delete, [int[]]$Keep)
+param([switch]$WhatIf, [switch]$Send, [string[]]$Delete, [string[]]$Keep)
+
+# Numbers are read as text: with "pwsh -File", "1,3" arrives as one string, which [int] would turn into 13.
+function Get-Ids($v) { @([regex]::Matches(($v -join ' '), '\d+') | ForEach-Object { [int]$_.Value } | Select-Object -Unique) }
+$deleteIds = Get-Ids $Delete; $keepIds = Get-Ids $Keep
 
 $ErrorActionPreference = 'SilentlyContinue'
 $dir     = $PSScriptRoot
@@ -94,10 +100,12 @@ function Ask($path, $why) {
 }
 
 # ---- answers to the last report -------------------------------------------------------------------
-if ($Delete -or $Keep) {
+if ($PSBoundParameters.ContainsKey('Delete') -or $PSBoundParameters.ContainsKey('Keep')) {
+    if (-not ($deleteIds -or $keepIds)) { 'No numbers given, nothing done.'; exit 1 }
+    $both = @($deleteIds | Where-Object { $_ -in $keepIds }); if ($both) { "Number $($both -join ', ') is in both lists, nothing done."; exit 1 }
     $rep = Get-Content $repFile -Raw | ConvertFrom-Json
-    foreach ($id in $Keep) { $a = $rep.Asks | Where-Object Id -eq $id; if ($a) { Add-Content $keepFile $a.Path; Say "keep always: $($a.Path)" } else { Say "no number $id in the last report" } }
-    foreach ($id in $Delete) {
+    foreach ($id in $keepIds) { $a = $rep.Asks | Where-Object Id -eq $id; if ($a) { Add-Content $keepFile $a.Path; Say "keep always: $($a.Path)" } else { Say "no number $id in the last report" } }
+    foreach ($id in $deleteIds) {
         $a = $rep.Asks | Where-Object Id -eq $id
         if (-not $a) { Say "no number $id in the last report"; continue }
         if (-not (Test-Path -LiteralPath $a.Path)) { Say "$id already gone: $($a.Path)"; continue }
@@ -191,19 +199,33 @@ $id = 0; $asks = @($asks | Sort-Object Bytes -Descending); foreach ($a in $asks)
 $total = ($done | Measure-Object Bytes -Sum).Sum; $free = (Get-PSDrive C).Free
 Say ('--- done: {0} counted, free {1} -> {2}, {3} questions' -f (Size $total), (Size $before), (Size $free), $asks.Count)
 
-$verb = if ($WhatIf) { 'would be deleted' } else { 'deleted' }
-$mail = @("Subject: Laptop cleanup: $(Size $total) $verb, $($asks.Count) to check", '', "$(Size $total) $verb. Free space now: $(Size $free).", '')
-$mail += @($done | Sort-Object Bytes -Descending | Where-Object Bytes -ge 50MB | ForEach-Object { "- $($_.Label): $(Size $_.Bytes)" })
-$mail += @($notes | ForEach-Object { "- $_" })
+$verb = if ($WhatIf) { 'would be deleted (test run)' } else { 'deleted' }
+$msg = @("🧹 Laptop cleanup", "$(Size $total) $verb, $(Size $free) free")
+$msg += @($notes | ForEach-Object { $_ })
 if ($asks) {
-    $mail += '', 'Not sure about these. Delete them?', ''
-    foreach ($a in $asks) {
-        $mail += "$($a.Id). $(Size $a.Bytes) - $($a.Why), last used $(Date $a.Newest)"
-        $mail += "   $($a.Path)"
-        $mail += "   Contents: $('{0:N0}' -f $a.Files) file$(if ($a.Files -ne 1) { 's' }) ($($a.Types))$(if ($a.Inside) { ': ' + $a.Inside })"; $mail += ''
+    $max = 15   # Telegram allows 4096 characters
+    $msg += '', $(if ($asks.Count -eq 1) { 'Not sure about this one:' } else { "Not sure about these $($asks.Count):" })
+    foreach ($a in $asks | Select-Object -First $max) {
+        $msg += '', "$($a.Id). $(Size $a.Bytes) - $($a.Why)"
+        if ($a.Why -notlike 'Work files of*') { $msg += $(if ($a.Path.Length -gt 120) { '...' + $a.Path.Substring($a.Path.Length - 117) } else { $a.Path }) }
+        $msg += "Last used $(Date $a.Newest), mostly $(($a.Types -split ', (?=\.|no type)')[0])"
     }
-    $mail += 'Answer in the "Monthly cleanup" chat in the Claude app, for example: delete 1 3, keep 2.', 'Keep means it never asks about that one again. No answer means nothing is deleted.'
+    if ($asks.Count -gt $max) { $msg += '', "+ $($asks.Count - $max) smaller ones, listed in last-report.json" }
+    $msg += '', $(if ($asks.Count -eq 1) { 'Reply "delete 1" or "keep 1".' } else { 'Reply for example "delete 1 3, keep 2".' }), 'Keep = never ask again. No reply = nothing deleted.'
 }
-Set-Content (Join-Path $dir 'mail.txt') $mail -Encoding utf8
+$msgFile = Join-Path $dir 'message.txt'
+Set-Content $msgFile $msg -Encoding utf8
 [pscustomobject]@{ When = (Get-Date -Format s); WhatIf = [bool]$WhatIf; Bytes = $total; Asks = $asks } | ConvertTo-Json -Depth 5 | Set-Content $repFile -Encoding utf8
+
+# Telegram: right after waking up there may be no internet yet, so try for about 10 minutes.
+# The error text isn't logged, because it could contain the bot's address.
+if ($Send -or -not $WhatIf) {
+    $sent = $false
+    foreach ($wait in 0, 15, 45, 120, 180, 240) {
+        Start-Sleep $wait
+        try { $sent = "$(& "$U\.claude\morning\send-telegram.ps1" $msgFile)" -like 'sent*' } catch { $sent = $false }
+        if ($sent) { break }
+    }
+    Say $(if ($sent) { 'Telegram message sent' } else { 'Telegram message NOT sent' })
+}
 Save-Log
