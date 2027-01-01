@@ -1,29 +1,39 @@
-<#
-  Registers the "Monthly Cleanup" scheduled task for the current user.
-  Runs monthly-cleanup.ps1 on the 1st of every month at 13:00; if the laptop was off or asleep
-  then, it runs as soon as possible afterwards. Started through `conhost --headless`, so no
-  console window flashes on screen.
+﻿<#
+  Registers the monthly cleanup tasks for the current user. Both run on the 1st of every month, or as
+  soon as possible afterwards if the laptop was off. Started through `conhost --headless`: no window.
 
-  powershell.exe -File install-monthly-cleanup.ps1 [-ScriptPath <path to monthly-cleanup.ps1>]
+  install-monthly-cleanup.ps1          "Monthly Cleanup", 13:00, normal rights
+  install-monthly-cleanup.ps1 -Admin   "Monthly Cleanup (admin)", 12:45, system files. Run elevated: it copies
+                                       the script to C:\Program Files\MonthlyCleanup and runs it once.
 #>
-param([string]$ScriptPath = (Join-Path $PSScriptRoot 'monthly-cleanup.ps1'))
+param([switch]$Admin)
 
-$ScriptPath = (Resolve-Path $ScriptPath).Path
-$name = 'Monthly Cleanup'
-$taskArgs = "--headless powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$ScriptPath`""
 $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $esc  = [System.Security.SecurityElement]
+if ($Admin) {
+    $dir = "$env:ProgramFiles\MonthlyCleanup"
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    Copy-Item (Join-Path $PSScriptRoot 'monthly-cleanup-admin.ps1') $dir -Force -ErrorAction Stop
+    $name = 'Monthly Cleanup (admin)'; $level = 'HighestAvailable'; $time = '12:45:00'
+    $exe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"; $script = "$dir\monthly-cleanup-admin.ps1"
+    $description = 'Clears system temp data: Windows Temp, crash file, NVIDIA driver downloads, old update downloads.'
+} else {
+    $name = 'Monthly Cleanup'; $level = 'LeastPrivilege'; $time = '13:00:00'
+    $exe = (Get-Command pwsh).Source; $script = Join-Path $PSScriptRoot 'monthly-cleanup.ps1'
+    $description = 'Clears temporary data and lists what it is not sure about. Log: cleanup.log next to the script.'
+}
+$taskArgs = "--headless `"$exe`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$script`""
 
 # Monthly triggers aren't available through New-ScheduledTaskTrigger, so the task is defined as XML.
 $xml = @"
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>Clears temporary data (Temp, crash dumps, Spotify and browser caches, Recycle Bin items older than 30 days). Log: cleanup.log next to the script.</Description>
+    <Description>$($esc::Escape($description))</Description>
   </RegistrationInfo>
   <Triggers>
     <CalendarTrigger>
-      <StartBoundary>2026-12-01T13:00:00</StartBoundary>
+      <StartBoundary>2027-01-01T$time</StartBoundary>
       <Enabled>true</Enabled>
       <ScheduleByMonth>
         <DaysOfMonth><Day>1</Day></DaysOfMonth>
@@ -35,7 +45,7 @@ $xml = @"
     <Principal id="Author">
       <UserId>$($esc::Escape($user))</UserId>
       <LogonType>InteractiveToken</LogonType>
-      <RunLevel>LeastPrivilege</RunLevel>
+      <RunLevel>$level</RunLevel>
     </Principal>
   </Principals>
   <Settings>
@@ -55,5 +65,6 @@ $xml = @"
 </Task>
 "@
 
-Register-ScheduledTask -TaskName $name -Xml $xml -Force | Out-Null
+Register-ScheduledTask -TaskName $name -Xml $xml -Force -ErrorAction Stop | Out-Null
+if ($Admin) { Start-ScheduledTask -TaskName $name }
 Get-ScheduledTask -TaskName $name | Get-ScheduledTaskInfo | Select-Object TaskName, NextRunTime
